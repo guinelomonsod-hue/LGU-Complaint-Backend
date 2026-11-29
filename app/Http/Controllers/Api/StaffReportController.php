@@ -106,24 +106,38 @@ class StaffReportController extends Controller
             ];
         }
 
-        // Count complaints received each month.
-        $receivedDates = (clone $complaints)
+        $databaseDriver = DB::connection()->getDriverName();
+        $monthExpressionFor = static fn (string $column): string => match ($databaseDriver) {
+            'pgsql' => "to_char(date_trunc('month', {$column}), 'YYYY-MM')",
+            'sqlite' => "strftime('%Y-%m', {$column})",
+            'mysql', 'mariadb' => "DATE_FORMAT({$column}, '%Y-%m')",
+            'sqlsrv' => "CONVERT(char(7), {$column}, 126)",
+            default => throw new \RuntimeException(
+                "Monthly staff report aggregation does not support database driver [{$databaseDriver}]."
+            ),
+        };
+
+        // Count complaints received each month in the database.
+        $receivedMonthExpression = $monthExpressionFor('complaints.created_at');
+        $receivedMonthlyCounts = (clone $complaints)
             ->whereBetween('complaints.created_at', [
                 $startMonth,
                 $now
             ])
-            ->pluck('complaints.created_at');
+            ->selectRaw("{$receivedMonthExpression} as month")
+            ->selectRaw('COUNT(*) as total')
+            ->groupByRaw($receivedMonthExpression)
+            ->orderBy('month')
+            ->get();
 
-        foreach ($receivedDates as $date) {
-            $key = CarbonImmutable::parse($date)->format('Y-m');
-
-            if (isset($monthly[$key])) {
-                $monthly[$key]['received']++;
+        foreach ($receivedMonthlyCounts as $monthlyCount) {
+            if (isset($monthly[$monthlyCount->month])) {
+                $monthly[$monthlyCount->month]['received'] = (int) $monthlyCount->total;
             }
         }
 
-        // Count approved resolutions each month.
-        $resolvedDates = DB::table('complaint_resolutions')
+        // Apply the existing filters before selecting one qualifying resolution per complaint.
+        $perComplaintResolvedAt = DB::table('complaint_resolutions')
             ->join(
                 'complaints',
                 'complaint_resolutions.complaint_id',
@@ -146,15 +160,21 @@ class StaffReportController extends Controller
             ->selectRaw(
                 'complaints.id, MIN(complaint_resolutions.reviewed_at) as reviewed_at'
             )
-            ->groupBy('complaints.id')
+            ->groupBy('complaints.id');
+
+        // Group the per-complaint dates by month in the database.
+        $resolvedMonthExpression = $monthExpressionFor('per_complaint.reviewed_at');
+        $resolvedMonthlyCounts = DB::query()
+            ->fromSub($perComplaintResolvedAt, 'per_complaint')
+            ->selectRaw("{$resolvedMonthExpression} as month")
+            ->selectRaw('COUNT(*) as total')
+            ->groupByRaw($resolvedMonthExpression)
+            ->orderBy('month')
             ->get();
 
-        foreach ($resolvedDates as $item) {
-            $key = CarbonImmutable::parse($item->reviewed_at)
-                ->format('Y-m');
-
-            if (isset($monthly[$key])) {
-                $monthly[$key]['resolved']++;
+        foreach ($resolvedMonthlyCounts as $monthlyCount) {
+            if (isset($monthly[$monthlyCount->month])) {
+                $monthly[$monthlyCount->month]['resolved'] = (int) $monthlyCount->total;
             }
         }
 

@@ -150,7 +150,7 @@ class StaffReportTest extends TestCase
         string $id,
         string $categoryId,
         string $status,
-        string $createdAt
+        ?string $createdAt
     ): void {
         DB::table('complaints')->insert([
             'id' => $id,
@@ -275,6 +275,98 @@ class StaffReportTest extends TestCase
             'month' => '2026-07',
             'received' => 1,
             'resolved' => 0,
+        ]);
+    }
+
+    public function test_monthly_summary_aggregates_window_boundaries_and_qualifying_resolutions_once_per_complaint(): void
+    {
+        $this->authenticateAs($this->staffId, 'staff@example.com');
+
+        $complaints = [
+            '10000000-0000-4000-8000-000000000011' => '2026-06-01 00:00:00',
+            '10000000-0000-4000-8000-000000000012' => '2026-06-15 10:00:00',
+            '10000000-0000-4000-8000-000000000013' => '2026-07-10 10:00:00',
+            '10000000-0000-4000-8000-000000000014' => '2026-09-30 23:59:59',
+            '10000000-0000-4000-8000-000000000015' => '2026-11-13 12:00:00',
+            '10000000-0000-4000-8000-000000000016' => '2026-05-31 23:59:59',
+            '10000000-0000-4000-8000-000000000017' => '2026-11-13 12:00:01',
+            '10000000-0000-4000-8000-000000000018' => null,
+            '10000000-0000-4000-8000-000000000019' => null,
+            '10000000-0000-4000-8000-000000000020' => null,
+            '10000000-0000-4000-8000-000000000021' => null,
+            '10000000-0000-4000-8000-000000000022' => null,
+            '10000000-0000-4000-8000-000000000023' => null,
+        ];
+
+        foreach ($complaints as $id => $createdAt) {
+            $this->createComplaint($id, $this->categoryOne, 'resolved', $createdAt);
+        }
+
+        $addApprovedResolution = function (string $resolutionId, string $complaintId, ?string $reviewedAt): void {
+            DB::table('complaint_resolutions')->insert([
+                'id' => $resolutionId,
+                'complaint_id' => $complaintId,
+                'submitted_by' => $this->citizenId,
+                'resolution_description' => 'Test approved resolution.',
+                'review_status' => 'approved',
+                'reviewed_by' => $this->staffId,
+                'submitted_at' => '2026-06-01 00:00:00',
+                'reviewed_at' => $reviewedAt,
+                'created_at' => '2026-06-01 00:00:00',
+                'updated_at' => '2026-06-01 00:00:00',
+            ]);
+        };
+
+        // The first qualifying review wins, even with another approved review in July.
+        $addApprovedResolution(
+            '20000000-0000-4000-8000-000000000011',
+            '10000000-0000-4000-8000-000000000019',
+            '2026-06-01 00:00:00'
+        );
+        $addApprovedResolution(
+            '20000000-0000-4000-8000-000000000012',
+            '10000000-0000-4000-8000-000000000019',
+            '2026-07-01 00:00:00'
+        );
+
+        // An earlier approval outside the window does not hide a later qualifying one.
+        $addApprovedResolution(
+            '20000000-0000-4000-8000-000000000013',
+            '10000000-0000-4000-8000-000000000020',
+            '2026-05-31 23:59:59'
+        );
+        $addApprovedResolution(
+            '20000000-0000-4000-8000-000000000014',
+            '10000000-0000-4000-8000-000000000020',
+            '2026-08-15 10:00:00'
+        );
+
+        $addApprovedResolution(
+            '20000000-0000-4000-8000-000000000015',
+            '10000000-0000-4000-8000-000000000021',
+            '2026-11-13 12:00:00'
+        );
+        $addApprovedResolution(
+            '20000000-0000-4000-8000-000000000016',
+            '10000000-0000-4000-8000-000000000022',
+            null
+        );
+        $addApprovedResolution(
+            '20000000-0000-4000-8000-000000000017',
+            '10000000-0000-4000-8000-000000000023',
+            '2026-11-13 12:00:01'
+        );
+
+        $response = $this->withToken($this->syntheticSupabaseToken($this->staffId, ['password']))
+            ->getJson('/api/staff/reports/summary');
+
+        $response->assertOk()->assertJsonPath('monthly', [
+            ['month' => '2026-06', 'received' => 2, 'resolved' => 1],
+            ['month' => '2026-07', 'received' => 1, 'resolved' => 0],
+            ['month' => '2026-08', 'received' => 0, 'resolved' => 1],
+            ['month' => '2026-09', 'received' => 1, 'resolved' => 0],
+            ['month' => '2026-10', 'received' => 0, 'resolved' => 0],
+            ['month' => '2026-11', 'received' => 1, 'resolved' => 1],
         ]);
     }
 

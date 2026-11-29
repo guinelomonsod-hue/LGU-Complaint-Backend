@@ -124,7 +124,7 @@ class DashboardSummaryController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
         if (!$profile || !$profile->is_active || $profile->role !== $role) {
             return response()->json([
                 'message' => 'You are not authorized to access these dashboard statistics.',
