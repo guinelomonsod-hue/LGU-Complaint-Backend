@@ -24,7 +24,7 @@ class DepartmentComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||
@@ -80,7 +80,7 @@ class DepartmentComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||
@@ -180,7 +180,7 @@ class DepartmentComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||
@@ -221,7 +221,7 @@ class DepartmentComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         // Only active Department Personnel can access this queue.
         if (
@@ -276,7 +276,7 @@ class DepartmentComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||
@@ -305,7 +305,7 @@ class DepartmentComplaintController extends Controller
                 'citizen',
                 'category',
                 'barangay',
-                'attachments',
+                'attachments:id,complaint_id,file_name,mime_type,file_size,created_at',
                 'activeAssignment.assignee',
             ])
             ->first();
@@ -332,7 +332,7 @@ class DepartmentComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||
@@ -413,7 +413,7 @@ class DepartmentComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'Department_Head') {
             return response()->json([

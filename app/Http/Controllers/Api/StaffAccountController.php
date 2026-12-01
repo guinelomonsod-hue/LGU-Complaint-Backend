@@ -144,7 +144,7 @@ class StaffAccountController extends Controller
 
         $validator = Validator::make($request->all(), [
             'full_name' => ['required', 'string', 'max:255'],
-            'email' => ['required', 'email', 'max:255'],
+            'email' => ['bail', 'required', 'string', 'max:254', 'email'],
             'role' => [
                 'required',
                 Rule::in([

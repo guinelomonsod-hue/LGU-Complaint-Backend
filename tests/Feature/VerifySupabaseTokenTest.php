@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Http\Middleware\VerifySupabaseToken;
+use App\Services\SupabaseSessionVerifier;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -94,6 +95,91 @@ class VerifySupabaseTokenTest extends TestCase
 
         $this->assertSame(401, $response->getStatusCode());
     Http::assertNothingSent();
+    }
+
+    public function test_expired_jwt_is_rejected_before_supabase_request(): void
+    {
+        $parts = explode('.', $this->syntheticToken(
+            '11111111-1111-4111-8111-111111111111',
+            ['oauth']
+        ));
+        $payload = json_decode(base64_decode(strtr($parts[1], '-_', '+/')), true);
+        $payload['exp'] = time() - 1;
+        $parts[1] = rtrim(strtr(base64_encode(json_encode($payload, JSON_THROW_ON_ERROR)), '+/', '-_'), '=');
+
+        [$response] = $this->verifySyntheticToken(
+            implode('.', $parts),
+            [
+                'id' => '11111111-1111-4111-8111-111111111111',
+                'email' => 'citizen@example.com',
+            ]
+        );
+
+        $this->assertSame(401, $response->getStatusCode());
+        Http::assertNothingSent();
+    }
+
+    public function test_token_without_a_valid_supabase_session_id_is_rejected_before_supabase_request(): void
+    {
+        $parts = explode('.', $this->syntheticToken(
+            '11111111-1111-4111-8111-111111111111',
+            ['oauth']
+        ));
+        $payload = json_decode(base64_decode(strtr($parts[1], '-_', '+/')), true);
+        $payload['session_id'] = 'not-a-session-uuid';
+        $parts[1] = rtrim(strtr(base64_encode(json_encode($payload, JSON_THROW_ON_ERROR)), '+/', '-_'), '=');
+
+        [$response] = $this->verifySyntheticToken(
+            implode('.', $parts),
+            [
+                'id' => '11111111-1111-4111-8111-111111111111',
+                'email' => 'citizen@example.com',
+            ]
+        );
+
+        $this->assertSame(401, $response->getStatusCode());
+        Http::assertNothingSent();
+    }
+
+    public function test_revoked_session_is_rejected_even_after_user_verification(): void
+    {
+        $userId = '11111111-1111-4111-8111-111111111111';
+        $sessionId = '99999999-9999-4999-8999-999999999999';
+        $token = $this->syntheticToken($userId, ['oauth']);
+        $verifier = Mockery::mock(SupabaseSessionVerifier::class);
+        $verifier->shouldReceive('hasActiveSession')
+            ->once()
+            ->with($userId, $sessionId)
+            ->andReturn(false);
+        $this->app->instance(SupabaseSessionVerifier::class, $verifier);
+
+        [$response] = $this->verifySyntheticToken(
+            $token,
+            ['id' => $userId, 'email' => 'citizen@example.com']
+        );
+
+        $this->assertSame(401, $response->getStatusCode());
+    }
+
+    public function test_session_validation_failure_fails_closed(): void
+    {
+        $userId = '11111111-1111-4111-8111-111111111111';
+        $verifier = Mockery::mock(SupabaseSessionVerifier::class);
+        $verifier->shouldReceive('hasActiveSession')
+            ->once()
+            ->andThrow(new \RuntimeException('private database detail'));
+        $this->app->instance(SupabaseSessionVerifier::class, $verifier);
+
+        [$response] = $this->verifySyntheticToken(
+            $this->syntheticToken($userId, ['oauth']),
+            ['id' => $userId, 'email' => 'citizen@example.com']
+        );
+
+        $this->assertSame(503, $response->getStatusCode());
+        $this->assertSame(
+            ['message' => 'Authentication session validation is unavailable.'],
+            $response->getData(true)
+        );
     }
 
     public function test_jwt_subject_mismatch_is_rejected(): void

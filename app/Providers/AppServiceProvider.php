@@ -6,6 +6,8 @@ use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\ServiceProvider;
+use App\Services\DatabaseSupabaseSessionVerifier;
+use App\Services\SupabaseSessionVerifier;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -14,7 +16,10 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->bind(
+            SupabaseSessionVerifier::class,
+            DatabaseSupabaseSessionVerifier::class
+        );
     }
 
     /**

@@ -9,6 +9,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Http\UploadedFile;
 use Mockery;
 use Tests\TestCase;
 
@@ -59,6 +60,7 @@ class ComplaintPriorityWorkflowTest extends TestCase
 
         Schema::create('complaints', function (Blueprint $table) {
             $table->uuid('id')->primary();
+            $table->string('tracking_number', 22)->nullable()->unique();
             $table->uuid('citizen_id');
             $table->boolean('is_anonymous')->default(false);
             $table->uuid('category_id');
@@ -203,11 +205,141 @@ class ComplaintPriorityWorkflowTest extends TestCase
             ->assertJsonPath('complaint.priority', 'medium')
             ->assertJsonPath('complaint.status', 'submitted')
             ->assertJsonPath('complaint.is_anonymous', false);
+        $trackingNumber = $response->json('complaint.tracking_number');
+        $this->assertMatchesRegularExpression('/^BS-[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){3}$/', $trackingNumber);
         $this->assertDatabaseHas('complaints', [
             'id' => $response->json('complaint.id'),
+            'tracking_number' => $trackingNumber,
             'priority' => 'medium',
             'is_anonymous' => false,
         ]);
+    }
+
+    public function test_tracking_number_search_returns_only_the_authenticated_citizens_complaint(): void
+    {
+        $this->authenticateAs(self::CITIZEN_ID);
+        $this->mockStorage();
+
+        $first = $this->postJson('/api/complaints', $this->citizenComplaintPayload())->assertCreated();
+        $second = $this->postJson('/api/complaints', $this->citizenComplaintPayload())->assertCreated();
+        $firstNumber = $first->json('complaint.tracking_number');
+        $secondNumber = $second->json('complaint.tracking_number');
+
+        $this->assertNotSame($firstNumber, $secondNumber);
+        $this->getJson('/api/complaints?search=' . urlencode($firstNumber))
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.tracking_number', $firstNumber);
+    }
+
+    public function test_unvalidated_colliding_complaint_attachment_is_rejected_before_storage(): void
+    {
+        $this->authenticateAs(self::CITIZEN_ID);
+        $this->mockStorage();
+
+        $this->call(
+            'POST',
+            '/api/complaints',
+            $this->citizenComplaintPayload(['attachments' => ['']]),
+            [],
+            [
+                'attachments' => [
+                    UploadedFile::fake()->create('unvalidated.txt', 1, 'text/plain'),
+                ],
+            ],
+            [
+                'HTTP_ACCEPT' => 'application/json',
+                'CONTENT_TYPE' => 'multipart/form-data',
+            ]
+        )
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('attachments.0');
+
+        $this->assertDatabaseCount('complaints', 0);
+    }
+
+    public function test_complaint_attachment_with_mismatched_content_type_is_rejected_before_storage(): void
+    {
+        $this->authenticateAs(self::CITIZEN_ID);
+        $this->mockStorage();
+
+        $this->call(
+            'POST',
+            '/api/complaints',
+            $this->citizenComplaintPayload(),
+            [],
+            ['attachments' => [UploadedFile::fake()->create('photo.jpg', 1, 'text/plain')]],
+            ['HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'multipart/form-data']
+        )
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('attachments.0');
+
+        $this->assertDatabaseCount('complaints', 0);
+    }
+
+    public function test_oversized_complaint_attachment_is_rejected_before_storage(): void
+    {
+        $this->authenticateAs(self::CITIZEN_ID);
+        $this->mockStorage();
+
+        $this->call(
+            'POST',
+            '/api/complaints',
+            $this->citizenComplaintPayload(),
+            [],
+            ['attachments' => [UploadedFile::fake()->image('large.png')->size(5121)]],
+            ['HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'multipart/form-data']
+        )
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('attachments.0');
+
+        $this->assertDatabaseCount('complaints', 0);
+    }
+
+    public function test_non_citizen_cannot_upload_complaint_attachments(): void
+    {
+        $this->authenticateAs(self::STAFF_ID);
+        $this->mockStorage();
+
+        $this->call(
+            'POST',
+            '/api/complaints',
+            $this->citizenComplaintPayload(),
+            [],
+            ['attachments' => [UploadedFile::fake()->image('evidence.jpg')]],
+            ['HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'multipart/form-data']
+        )->assertForbidden();
+
+        $this->assertDatabaseCount('complaints', 0);
+    }
+
+    public function test_citizen_upload_response_does_not_expose_storage_metadata(): void
+    {
+        $this->authenticateAs(self::CITIZEN_ID);
+        $storage = Mockery::mock(SupabaseStorageService::class);
+        $storage->shouldReceive('upload')
+            ->once()
+            ->with(
+                Mockery::type(UploadedFile::class),
+                Mockery::pattern('/^complaints\/[0-9a-f-]+\/[0-9a-f-]+\.(jpg|jpeg|png|webp)$/')
+            );
+        $this->app->instance(SupabaseStorageService::class, $storage);
+
+        $response = $this->call(
+            'POST',
+            '/api/complaints',
+            $this->citizenComplaintPayload(),
+            [],
+            ['attachments' => [UploadedFile::fake()->image('private-name.jpg')]],
+            ['HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'multipart/form-data']
+        )->assertCreated();
+
+        $attachment = $response->json('complaint.attachments.0');
+        $this->assertIsArray($attachment);
+        $this->assertMatchesRegularExpression('/^evidence\.(jpg|jpeg|png|webp)$/', $attachment['file_name']);
+        $this->assertArrayNotHasKey('file_path', $attachment);
+        $this->assertArrayNotHasKey('uploaded_by', $attachment);
+        $this->assertStringNotContainsString('private-name', json_encode($attachment));
     }
 
     public function test_citizen_can_submit_an_incident_in_another_barangay(): void

@@ -6,11 +6,13 @@ use App\Models\Complaint;
 use App\Models\ComplaintAssignment;
 use App\Models\ComplaintResolution;
 use App\Models\Profile;
+use App\Services\SupabaseStorageService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Http\UploadedFile;
+use Mockery;
 use Tests\TestCase;
 
 class ComplaintResolutionTest extends TestCase
@@ -241,6 +243,24 @@ class ComplaintResolutionTest extends TestCase
         ];
     }
 
+    private function addResolutionAttachment(ComplaintResolution $resolution): string
+    {
+        $attachmentId = (string) str()->uuid();
+        DB::table('complaint_resolution_attachments')->insert([
+            'id' => $attachmentId,
+            'resolution_id' => $resolution->id,
+            'uploaded_by' => $this->departmentPersonnelId,
+            'file_path' => 'resolutions/private/private-evidence.pdf',
+            'file_name' => 'citizen-address-evidence.pdf',
+            'mime_type' => 'application/pdf',
+            'file_size' => 1024,
+            'evidence_type' => 'supporting',
+            'created_at' => now(),
+        ]);
+
+        return $attachmentId;
+    }
+
     public function test_barangay_head_can_submit_resolution(): void
     {
         $complaint = $this->createComplaint('barangay');
@@ -405,6 +425,98 @@ class ComplaintResolutionTest extends TestCase
         ])->assertUnprocessable()->assertJsonValidationErrors('completed_at');
     }
 
+    public function test_unvalidated_colliding_resolution_upload_is_rejected_before_storage(): void
+    {
+        $complaint = $this->createComplaint('barangay');
+        $this->assignComplaint($complaint, $this->barangayHeadId, 'barangay');
+        $this->authenticateAs($this->barangayHeadId, 'barangay@example.com');
+
+        $storage = Mockery::mock(SupabaseStorageService::class);
+        $storage->shouldNotReceive('upload');
+        $this->app->instance(SupabaseStorageService::class, $storage);
+
+        $this->call(
+            'POST',
+            "/api/complaints/{$complaint->id}/resolutions",
+            [
+                'resolution_description' => 'The completed work is ready for inspection.',
+                'completed_at' => now()->toDateString(),
+                'before_photo' => '',
+            ],
+            [],
+            [
+                'before_photo' => UploadedFile::fake()->create('unvalidated.txt', 1, 'text/plain'),
+                'evidence' => [UploadedFile::fake()->image('supporting.jpg')],
+            ],
+            [
+                'HTTP_ACCEPT' => 'application/json',
+                'CONTENT_TYPE' => 'multipart/form-data',
+            ]
+        )
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('before_photo');
+    }
+
+    public function test_resolution_evidence_mime_mismatch_is_rejected_before_storage(): void
+    {
+        $complaint = $this->createComplaint('barangay');
+        $this->assignComplaint($complaint, $this->barangayHeadId, 'barangay');
+        $this->authenticateAs($this->barangayHeadId, 'barangay@example.com');
+
+        $storage = Mockery::mock(SupabaseStorageService::class);
+        $storage->shouldNotReceive('upload');
+        $this->app->instance(SupabaseStorageService::class, $storage);
+
+        $this->call(
+            'POST',
+            "/api/complaints/{$complaint->id}/resolutions",
+            [
+                'resolution_description' => 'The completed work is ready for inspection.',
+                'completed_at' => now()->toDateString(),
+            ],
+            [],
+            [
+                'before_photo' => UploadedFile::fake()->image('before.jpg'),
+                'evidence' => [UploadedFile::fake()->create('evidence.jpg', 1, 'text/plain')],
+            ],
+            ['HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'multipart/form-data']
+        )
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('evidence.0');
+
+        $this->assertDatabaseCount('complaint_resolutions', 0);
+    }
+
+    public function test_oversized_resolution_evidence_is_rejected_before_storage(): void
+    {
+        $complaint = $this->createComplaint('barangay');
+        $this->assignComplaint($complaint, $this->barangayHeadId, 'barangay');
+        $this->authenticateAs($this->barangayHeadId, 'barangay@example.com');
+
+        $storage = Mockery::mock(SupabaseStorageService::class);
+        $storage->shouldNotReceive('upload');
+        $this->app->instance(SupabaseStorageService::class, $storage);
+
+        $this->call(
+            'POST',
+            "/api/complaints/{$complaint->id}/resolutions",
+            [
+                'resolution_description' => 'The completed work is ready for inspection.',
+                'completed_at' => now()->toDateString(),
+            ],
+            [],
+            [
+                'before_photo' => UploadedFile::fake()->image('before.jpg'),
+                'evidence' => [UploadedFile::fake()->image('large.png')->size(10241)],
+            ],
+            ['HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'multipart/form-data']
+        )
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('evidence.0');
+
+        $this->assertDatabaseCount('complaint_resolutions', 0);
+    }
+
     public function test_lgu_staff_resolution_queue_redacts_anonymous_complaint_identity(): void
     {
         $complaint = $this->createComplaint('barangay');
@@ -412,7 +524,8 @@ class ComplaintResolutionTest extends TestCase
             'citizen_id' => $this->citizenId,
         ]);
         DB::table('complaints')->where('id', $complaint->id)->update(['is_anonymous' => true]);
-        $this->createPendingResolution($complaint);
+        $resolution = $this->createPendingResolution($complaint);
+        $attachmentId = $this->addResolutionAttachment($resolution);
 
         $this->authenticateAs($this->staffId, 'staff@example.com');
 
@@ -421,7 +534,112 @@ class ComplaintResolutionTest extends TestCase
         $response->assertOk()
             ->assertJsonPath('data.0.complaint.is_anonymous', true)
             ->assertJsonMissingPath('data.0.complaint.citizen_id')
-            ->assertJsonMissingPath('data.0.complaint.citizen');
+            ->assertJsonMissingPath('data.0.complaint.citizen')
+            ->assertJsonPath('data.0.attachments.0.id', $attachmentId)
+            ->assertJsonPath('data.0.attachments.0.file_name', 'Anonymous evidence')
+            ->assertJsonMissingPath('data.0.attachments.0.file_path')
+            ->assertJsonMissingPath('data.0.attachments.0.uploaded_by');
+
+        $this->assertDatabaseHas('complaint_resolution_attachments', [
+            'id' => $attachmentId,
+            'file_name' => 'citizen-address-evidence.pdf',
+            'file_path' => 'resolutions/private/private-evidence.pdf',
+        ]);
+    }
+
+    public function test_lgu_staff_resolution_queue_preserves_identified_complaint_filename_without_storage_path(): void
+    {
+        $complaint = $this->createComplaint('barangay');
+        $resolution = $this->createPendingResolution($complaint);
+        $attachmentId = $this->addResolutionAttachment($resolution);
+
+        $this->authenticateAs($this->staffId, 'staff@example.com');
+
+        $this->getJson('/api/staff/resolutions')
+            ->assertOk()
+            ->assertJsonPath('data.0.attachments.0.id', $attachmentId)
+            ->assertJsonPath('data.0.attachments.0.file_name', 'citizen-address-evidence.pdf')
+            ->assertJsonMissingPath('data.0.attachments.0.file_path');
+    }
+
+    public function test_lgu_staff_resolution_review_redacts_anonymous_evidence_filename(): void
+    {
+        $complaint = $this->createComplaint('barangay');
+        DB::table('complaints')->where('id', $complaint->id)->update(['is_anonymous' => true]);
+        $resolution = $this->createPendingResolution($complaint);
+        $attachmentId = $this->addResolutionAttachment($resolution);
+
+        $this->authenticateAs($this->staffId, 'staff@example.com');
+
+        $this->postJson("/api/staff/resolutions/{$resolution->id}/review", [
+            'decision' => 'returned',
+            'review_comment' => 'Please provide clearer supporting evidence.',
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.resolution.attachments.0.id', $attachmentId)
+            ->assertJsonPath('data.resolution.attachments.0.file_name', 'Anonymous evidence')
+            ->assertJsonMissingPath('data.resolution.attachments.0.file_path')
+            ->assertJsonMissingPath('data.resolution.attachments.0.uploaded_by')
+            ->assertJsonMissingPath('data.complaint.citizen_id');
+
+        $this->assertDatabaseHas('complaint_resolution_attachments', [
+            'id' => $attachmentId,
+            'file_name' => 'citizen-address-evidence.pdf',
+        ]);
+    }
+
+    public function test_lgu_staff_resolution_review_preserves_identified_evidence_filename(): void
+    {
+        $complaint = $this->createComplaint('barangay');
+        $resolution = $this->createPendingResolution($complaint);
+        $attachmentId = $this->addResolutionAttachment($resolution);
+
+        $this->authenticateAs($this->staffId, 'staff@example.com');
+
+        $this->postJson("/api/staff/resolutions/{$resolution->id}/review", [
+            'decision' => 'returned',
+            'review_comment' => 'Please provide clearer supporting evidence.',
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.resolution.attachments.0.id', $attachmentId)
+            ->assertJsonPath('data.resolution.attachments.0.file_name', 'citizen-address-evidence.pdf')
+            ->assertJsonMissingPath('data.resolution.attachments.0.file_path');
+    }
+
+    public function test_lgu_staff_resolution_queue_keeps_required_history_and_submitter_data_without_nested_history_submitters(): void
+    {
+        $complaint = $this->createComplaint('barangay');
+
+        $historicalResolution = ComplaintResolution::create([
+            'complaint_id' => $complaint->id,
+            'submitted_by' => $this->departmentPersonnelId,
+            'resolution_description' => 'A previous resolution was reviewed.',
+            'review_status' => 'returned',
+            'reviewed_by' => $this->staffId,
+            'review_comment' => 'Please provide additional evidence.',
+            'submitted_at' => now()->subDays(2),
+            'reviewed_at' => now()->subDay(),
+        ]);
+        $pendingResolution = $this->createPendingResolution($complaint);
+
+        $this->authenticateAs($this->staffId, 'staff@example.com');
+
+        $response = $this->getJson('/api/staff/resolutions');
+        $response->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $pendingResolution->id)
+            ->assertJsonPath('data.0.review_status', 'pending_review')
+            ->assertJsonPath('data.0.submitter.id', $this->barangayHeadId)
+            ->assertJsonPath('data.0.submitter.full_name', 'Test Barangay Head')
+            ->assertJsonCount(2, 'data.0.complaint.resolutions');
+
+        $historicalEntry = collect($response->json('data.0.complaint.resolutions'))
+            ->firstWhere('id', $historicalResolution->id);
+
+        $this->assertNotNull($historicalEntry);
+        $this->assertSame($this->staffId, data_get($historicalEntry, 'reviewer.id'));
+        $this->assertSame('Test LGU Staff', data_get($historicalEntry, 'reviewer.full_name'));
+        $this->assertArrayNotHasKey('submitter', $historicalEntry);
     }
 
     public function test_lgu_staff_can_approve_resolution_and_resolve_complaint(): void

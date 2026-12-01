@@ -48,7 +48,7 @@ Route::middleware([VerifySupabaseToken::class, RedactAnonymousComplaintIdentity:
 
     Route::get('/auth/profile', function (Request $request) {
         $user = $request->attributes->get('supabase_user');
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile) {
             return response()->json([

@@ -333,4 +333,47 @@ class StaffAccountTest extends TestCase
         ]);
     }
 
+    public function test_staff_invitation_rejects_oversized_unicode_email_before_idn_validation(): void
+    {
+        $adminId = '88888888-8888-4888-8888-888888888888';
+        Schema::create('profiles', function (Blueprint $table) {
+            $table->uuid('id')->primary();
+            $table->string('full_name');
+            $table->string('email');
+            $table->string('role');
+            $table->uuid('barangay_id')->nullable();
+            $table->uuid('department_id')->nullable();
+            $table->boolean('is_active')->default(true);
+            $table->timestamps();
+        });
+
+        Profile::create([
+            'id' => $adminId,
+            'full_name' => 'Test Administrator',
+            'email' => 'admin@example.com',
+            'role' => 'System Administrator',
+            'is_active' => true,
+        ]);
+
+        Http::fake([
+            '*' => Http::response([
+                'id' => $adminId,
+                'email' => 'admin@example.com',
+                'app_metadata' => ['bantayserbisyo_password_setup_completed' => true],
+            ], 200),
+        ]);
+
+        $oversizedUnicodeEmail = 'user@' . str_repeat('é', 128) . '.test';
+        $this->withToken($this->syntheticSupabaseToken($adminId, ['password']))
+            ->postJson('/api/staff-accounts', [
+                'full_name' => 'Test Invite',
+                'email' => $oversizedUnicodeEmail,
+                'role' => 'LGU-Staff',
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('email');
+
+        $this->assertDatabaseCount('profiles', 1);
+    }
+
 }

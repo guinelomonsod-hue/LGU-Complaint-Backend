@@ -32,7 +32,7 @@ class FeedbackController extends Controller
             $statistics = $this->statistics(clone $statisticsQuery);
             $page = Feedback::query()
                 ->where('citizen_id', $profile->id)
-                ->with('complaint:id,title,is_anonymous')
+                ->with('complaint:id,tracking_number,title,is_anonymous')
                 ->latest()
                 ->paginate(10);
 

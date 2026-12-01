@@ -90,6 +90,22 @@ class AIComplaintControllerTest extends TestCase
         }
     }
 
+    public function test_empty_message_is_rejected_before_calling_the_ai_service(): void
+    {
+        $service = Mockery::mock(AIComplaintService::class);
+        $service->shouldNotReceive('chat');
+
+        try {
+            app(AIComplaintController::class)->chat(
+                $this->requestWithMessages([['role' => 'user', 'text' => '   ']]),
+                $service
+            );
+            $this->fail('Expected the empty message to fail validation.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('messages.0.text', $exception->errors());
+        }
+    }
+
     public function test_ai_route_uses_per_user_ten_per_minute_limit_with_friendly_429(): void
     {
         $route = collect(app('router')->getRoutes())->first(

@@ -10,11 +10,13 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Illuminate\Database\QueryException;
 use App\Models\ComplaintEscalation;
 use App\Models\ComplaintAssignment;
 use Illuminate\Validation\Rule;
 use App\Models\Notification;
 use Throwable;
+use App\Support\ComplaintTrackingNumber;
 
 class ComplaintController extends Controller
 {
@@ -28,7 +30,7 @@ class ComplaintController extends Controller
             return response()->json(['message' => 'Authentication is required.'], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || !$profile->is_active || $profile->role !== 'Barangay_Head') {
             return response()->json(['message' => 'Only active Barangay Heads can access this complaint queue.'], 403);
@@ -78,7 +80,7 @@ class ComplaintController extends Controller
             return response()->json(['message' => 'Authentication is required.'], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || !$profile->is_active || $profile->role !== 'Barangay_Head') {
             return response()->json(['message' => 'Only active Barangay Heads can access this complaint history.'], 403);
@@ -142,7 +144,7 @@ class ComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'citizen') {
             return response()->json([
@@ -150,8 +152,17 @@ class ComplaintController extends Controller
             ], 403);
         }
 
+        $validated = $request->validate([
+            'search' => ['sometimes', 'string', 'max:22'],
+        ]);
+
         $citizenComplaints = Complaint::query()
             ->where('citizen_id', $profile->id);
+
+        if (!empty($validated['search'])) {
+            $search = strtoupper(trim($validated['search']));
+            $citizenComplaints->where('tracking_number', $search);
+        }
 
         $statusCounts = (clone $citizenComplaints)
             ->selectRaw('status, COUNT(*) as aggregate')
@@ -201,7 +212,7 @@ class ComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'citizen') {
             return response()->json([
@@ -264,7 +275,7 @@ class ComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'citizen') {
             return response()->json([
@@ -304,11 +315,14 @@ class ComplaintController extends Controller
                 'required',
                 'file',
                 'mimes:jpg,jpeg,png,webp',
+                'mimetypes:image/jpeg,image/png,image/webp',
                 'max:5120',
             ],
         ]);
 
-        $files = $request->file('attachments', []);
+        // Process only the file instances returned by the validator. Do not
+        // re-read raw request uploads after validation.
+        $files = $validated['attachments'] ?? [];
 
         $complaintId = (string) Str::uuid();
 
@@ -362,6 +376,7 @@ class ComplaintController extends Controller
                     'priority' => 'medium',
                     'status' => 'submitted',
                 ]);
+                $complaint->tracking_number = ComplaintTrackingNumber::generate();
                 $complaint->is_anonymous = (bool) ($validated['is_anonymous'] ?? false);
                 $complaint->save();
 
@@ -425,7 +440,7 @@ class ComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||
@@ -535,26 +550,79 @@ class ComplaintController extends Controller
                 ], 422);
             }
 
-            $hasPendingExternalEscalation = ComplaintEscalation::where('complaint_id', $complaint->id)
-                ->where('escalation_type', 'department_to_higher_authority')
-                ->where('status', 'pending')
-                ->exists();
+            try {
+                $escalation = DB::transaction(function () use (
+                    $complaint,
+                    $profile,
+                    $office,
+                    $reason
+                ) {
+                    // Serialize external escalation creation for this complaint.
+                    $lockedComplaint = Complaint::whereKey($complaint->id)
+                        ->lockForUpdate()
+                        ->firstOrFail();
 
-            if ($hasPendingExternalEscalation) {
+                    if (!in_array($lockedComplaint->status, ['assigned', 'in_progress'], true)) {
+                        abort(422, 'Only assigned or in-progress complaints can be escalated.');
+                    }
+
+                    $currentAssignment = ComplaintAssignment::where('complaint_id', $lockedComplaint->id)
+                        ->where('assignment_level', 'lgu')
+                        ->where('department_id', $profile->department_id)
+                        ->whereNull('ended_at')
+                        ->latest('assigned_at')
+                        ->lockForUpdate()
+                        ->first();
+
+                    if (!$currentAssignment) {
+                        abort(403, 'You are not authorized to escalate this complaint.');
+                    }
+
+                    $hasPendingExternalEscalation = ComplaintEscalation::where(
+                        'complaint_id',
+                        $lockedComplaint->id
+                    )
+                        ->where('escalation_type', 'department_to_higher_authority')
+                        ->where('status', 'pending')
+                        ->exists();
+
+                    if ($hasPendingExternalEscalation) {
+                        return null;
+                    }
+
+                    return ComplaintEscalation::create([
+                        'complaint_id' => $lockedComplaint->id,
+                        'escalation_type' => 'department_to_higher_authority',
+                        'requested_by' => $profile->id,
+                        'origin_department_id' => $profile->department_id,
+                        'higher_authority_office' => $office,
+                        'reason' => $reason,
+                        'status' => 'pending',
+                    ]);
+                });
+            } catch (QueryException $exception) {
+                // The partial unique index is a final guard if another writer
+                // does not follow the complaint-row locking protocol.
+                $hasPendingExternalEscalation = ComplaintEscalation::where(
+                    'complaint_id',
+                    $complaint->id
+                )
+                    ->where('escalation_type', 'department_to_higher_authority')
+                    ->where('status', 'pending')
+                    ->exists();
+
+                if (!$hasPendingExternalEscalation) {
+                    throw $exception;
+                }
+
+                $escalation = null;
+            }
+
+            if (!$escalation) {
                 return response()->json([
                     'message' => 'This complaint already has a pending external escalation.',
                 ], 422);
             }
-
-            $escalation = ComplaintEscalation::create([
-                'complaint_id' => $complaint->id,
-                'escalation_type' => 'department_to_higher_authority',
-                'requested_by' => $profile->id,
-                'origin_department_id' => $profile->department_id,
-                'higher_authority_office' => $office,
-                'reason' => $reason,
-                'status' => 'pending',
-            ]);
         }
 
         return response()->json([
@@ -596,7 +664,7 @@ class ComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || !$profile->is_active || $profile->role !== 'Department_Head') {
             return response()->json([
@@ -679,7 +747,7 @@ class ComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||

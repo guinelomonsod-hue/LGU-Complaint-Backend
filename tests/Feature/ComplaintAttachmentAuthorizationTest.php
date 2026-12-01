@@ -3,7 +3,10 @@
 namespace Tests\Feature;
 
 use App\Models\Profile;
+use App\Http\Middleware\RedactAnonymousComplaintIdentity;
 use App\Services\SupabaseStorageService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -21,9 +24,11 @@ class ComplaintAttachmentAuthorizationTest extends TestCase
     private const OTHER_CITIZEN_ID = '34343434-3434-4343-8343-343434343434';
     private const STAFF_ID = '44444444-4444-4444-8444-444444444444';
     private const BARANGAY_HEAD_ID = '45454545-4545-4545-8545-454545454545';
+    private const ADMIN_ID = '46464646-4646-4646-8646-464646464646';
     private const DEPARTMENT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     private const OTHER_DEPARTMENT_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     private const BARANGAY_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    private const OTHER_BARANGAY_ID = 'cececece-cece-4ece-8ece-cececececece';
     private const COMPLAINT_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
     private const ATTACHMENT_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 
@@ -50,6 +55,10 @@ class ComplaintAttachmentAuthorizationTest extends TestCase
         });
 
         Schema::create('barangays', function (Blueprint $table) {
+            $table->uuid('id')->primary();
+            $table->string('name');
+        });
+        Schema::create('complaint_categories', function (Blueprint $table) {
             $table->uuid('id')->primary();
             $table->string('name');
         });
@@ -133,10 +142,15 @@ class ComplaintAttachmentAuthorizationTest extends TestCase
         $this->createProfile(self::OTHER_CITIZEN_ID, 'citizen');
         $this->createProfile(self::STAFF_ID, 'LGU-Staff');
         $this->createProfile(self::BARANGAY_HEAD_ID, 'Barangay_Head', null, self::BARANGAY_ID);
+        $this->createProfile(self::ADMIN_ID, 'System Administrator');
 
         DB::table('barangays')->insert([
             'id' => self::BARANGAY_ID,
             'name' => 'Test Barangay',
+        ]);
+        DB::table('barangays')->insert([
+            'id' => self::OTHER_BARANGAY_ID,
+            'name' => 'Other Barangay',
         ]);
         DB::table('complaints')->insert([
             'id' => self::COMPLAINT_ID,
@@ -355,12 +369,194 @@ class ComplaintAttachmentAuthorizationTest extends TestCase
             ->assertOk();
     }
 
+    public function test_lgu_staff_can_retrieve_anonymous_citizen_evidence_signed_url(): void
+    {
+        DB::table('complaints')
+            ->where('id', self::COMPLAINT_ID)
+            ->update(['is_anonymous' => true]);
+        $this->mockSignedUrl();
+        $this->authenticateAs(self::STAFF_ID);
+
+        $this->getJson('/api/complaint-attachments/' . self::ATTACHMENT_ID . '/signed-url')
+            ->assertOk()
+            ->assertJsonPath('signed_url', 'https://storage.example/signed-evidence')
+            ->assertJsonPath('expires_in', 300);
+    }
+
+    public function test_system_administrator_cannot_see_anonymous_identity_in_complaint_list_or_detail(): void
+    {
+        DB::table('complaints')
+            ->where('id', self::COMPLAINT_ID)
+            ->update(['is_anonymous' => true]);
+
+        $this->authenticateAs(self::ADMIN_ID);
+        $list = $this->getJson('/api/admin/complaints')->assertOk();
+        $listedComplaint = $list->json('data.0');
+
+        $this->assertSame(self::COMPLAINT_ID, $listedComplaint['id']);
+        $this->assertSame('Road repair', $listedComplaint['title']);
+        $this->assertTrue($listedComplaint['is_anonymous']);
+        $this->assertArrayNotHasKey('citizen_id', $listedComplaint);
+        $this->assertArrayNotHasKey('citizen', $listedComplaint);
+
+        $detail = $this->getJson('/api/admin/complaints/' . self::COMPLAINT_ID)
+            ->assertOk();
+        $complaint = $detail->json('data');
+
+        $this->assertSame(self::COMPLAINT_ID, $complaint['id']);
+        $this->assertSame('Road repair', $complaint['title']);
+        $this->assertTrue($complaint['is_anonymous']);
+        $this->assertArrayNotHasKey('citizen_id', $complaint);
+        $this->assertArrayNotHasKey('citizen', $complaint);
+        $this->assertSame('Anonymous evidence', $complaint['attachments'][0]['file_name']);
+        $this->assertArrayNotHasKey('uploaded_by', $complaint['attachments'][0]);
+        $this->assertArrayNotHasKey('file_path', $complaint['attachments'][0]);
+    }
+
+    public function test_system_administrator_retains_identified_complaint_identity_and_legitimate_details(): void
+    {
+        $this->authenticateAs(self::ADMIN_ID);
+
+        $detail = $this->getJson('/api/admin/complaints/' . self::COMPLAINT_ID)
+            ->assertOk();
+        $complaint = $detail->json('data');
+
+        $this->assertSame('Road repair', $complaint['title']);
+        $this->assertSame(self::CITIZEN_ID, $complaint['citizen_id']);
+        $this->assertSame(self::CITIZEN_ID . '@example.com', $complaint['citizen']['email']);
+        $this->assertSame('evidence.jpg', $complaint['attachments'][0]['file_name']);
+        $this->assertArrayNotHasKey('file_path', $complaint['attachments'][0]);
+    }
+
+    public function test_staff_and_assigned_personnel_receive_anonymous_original_evidence_without_identity_or_storage_paths(): void
+    {
+        $this->assertStaffAndAssignedPersonnelReceiveOriginalEvidence(true);
+    }
+
+    public function test_staff_and_assigned_personnel_receive_identified_original_evidence(): void
+    {
+        $this->assertStaffAndAssignedPersonnelReceiveOriginalEvidence(false);
+    }
+
+    public function test_currently_assigned_personnel_can_retrieve_anonymous_citizen_evidence_signed_url(): void
+    {
+        DB::table('complaints')
+            ->where('id', self::COMPLAINT_ID)
+            ->update(['is_anonymous' => true]);
+        $this->createAssignment(self::PERSONNEL_ID);
+        $this->mockSignedUrl();
+        $this->authenticateAs(self::PERSONNEL_ID);
+
+        $this->getJson('/api/complaint-attachments/' . self::ATTACHMENT_ID . '/signed-url')
+            ->assertOk()
+            ->assertJsonPath('signed_url', 'https://storage.example/signed-evidence')
+            ->assertJsonPath('expires_in', 300);
+    }
+
+    private function assertStaffAndAssignedPersonnelReceiveOriginalEvidence(bool $anonymous): void
+    {
+        DB::table('complaints')
+            ->where('id', self::COMPLAINT_ID)
+            ->update(['is_anonymous' => $anonymous]);
+
+        $this->authenticateAs(self::STAFF_ID);
+        $staffResponse = $this->getJson('/api/staff/complaints/' . self::COMPLAINT_ID)
+            ->assertOk();
+        $staffData = $staffResponse->json('data');
+        $this->assertSame(self::ATTACHMENT_ID, $staffData['attachments'][0]['id']);
+        $this->assertSame('image/jpeg', $staffData['attachments'][0]['mime_type']);
+        $this->assertArrayNotHasKey('file_path', $staffData['attachments'][0]);
+
+        if ($anonymous) {
+            $this->assertArrayNotHasKey('citizen_id', $staffData);
+            $this->assertSame('Anonymous evidence', $staffData['attachments'][0]['file_name']);
+        } else {
+            $this->assertSame(self::CITIZEN_ID, $staffData['citizen_id']);
+            $this->assertSame('evidence.jpg', $staffData['attachments'][0]['file_name']);
+        }
+
+        $this->createAssignment(self::PERSONNEL_ID);
+        $this->authenticateAs(self::PERSONNEL_ID);
+        $personnelResponse = $this->getJson('/api/department/personnel/complaints/' . self::COMPLAINT_ID)
+            ->assertOk();
+        $personnelData = $personnelResponse->json('data');
+        $this->assertSame(self::ATTACHMENT_ID, $personnelData['attachments'][0]['id']);
+        $this->assertSame('image/jpeg', $personnelData['attachments'][0]['mime_type']);
+        $this->assertArrayNotHasKey('file_path', $personnelData['attachments'][0]);
+
+        if ($anonymous) {
+            $this->assertArrayNotHasKey('citizen_id', $personnelData);
+            $this->assertArrayNotHasKey('citizen', $personnelData);
+            $this->assertSame('Anonymous evidence', $personnelData['attachments'][0]['file_name']);
+        } else {
+            $this->assertSame(self::CITIZEN_ID, $personnelData['citizen_id']);
+            $this->assertSame('evidence.jpg', $personnelData['attachments'][0]['file_name']);
+        }
+    }
+
     public function test_citizen_cannot_access_another_citizens_attachment(): void
     {
         $this->authenticateAs(self::OTHER_CITIZEN_ID);
 
         $this->getJson('/api/complaint-attachments/' . self::ATTACHMENT_ID . '/signed-url')
             ->assertForbidden();
+    }
+
+    public function test_citizen_cannot_access_another_citizens_anonymous_complaint_details(): void
+    {
+        $this->authenticateAs(self::OTHER_CITIZEN_ID);
+
+        $this->getJson('/api/complaints/' . self::COMPLAINT_ID)
+            ->assertNotFound();
+    }
+
+    public function test_anonymous_nested_identity_is_redacted_for_all_internal_roles(): void
+    {
+        $roles = [
+            'System Administrator',
+            'LGU-Staff',
+            'Barangay_Head',
+            'Department_Head',
+            'Department_Personnel',
+        ];
+
+        foreach ($roles as $role) {
+            $request = Request::create('/api/privacy-fixture', 'GET');
+            $request->attributes->set('profile', (object) ['role' => $role]);
+            $response = (new RedactAnonymousComplaintIdentity())->handle(
+                $request,
+                fn () => new JsonResponse([
+                    'data' => [
+                        'id' => self::COMPLAINT_ID,
+                        'title' => 'Road repair',
+                        'description' => 'A report requiring review.',
+                        'is_anonymous' => true,
+                        'citizen_id' => self::CITIZEN_ID,
+                        'citizen' => ['id' => self::CITIZEN_ID, 'email' => 'private@example.invalid'],
+                        'updates' => [[
+                            'profile_id' => self::CITIZEN_ID,
+                            'citizen_name' => 'Private Citizen',
+                        ]],
+                        'attachments' => [[
+                            'file_name' => 'private-name.jpg',
+                            'file_path' => 'private/storage/key',
+                            'uploaded_by' => self::CITIZEN_ID,
+                        ]],
+                    ],
+                ])
+            );
+
+            $payload = $response->getData(true)['data'];
+            $this->assertSame('Road repair', $payload['title'], $role);
+            $this->assertSame('A report requiring review.', $payload['description'], $role);
+            $this->assertArrayNotHasKey('citizen_id', $payload, $role);
+            $this->assertArrayNotHasKey('citizen', $payload, $role);
+            $this->assertArrayNotHasKey('profile_id', $payload['updates'][0], $role);
+            $this->assertArrayNotHasKey('citizen_name', $payload['updates'][0], $role);
+            $this->assertSame('Anonymous evidence', $payload['attachments'][0]['file_name'], $role);
+            $this->assertArrayNotHasKey('file_path', $payload['attachments'][0], $role);
+            $this->assertArrayNotHasKey('uploaded_by', $payload['attachments'][0], $role);
+        }
     }
 
     public function test_citizen_cannot_access_pending_or_returned_resolution_evidence(): void
@@ -409,6 +605,21 @@ class ComplaintAttachmentAuthorizationTest extends TestCase
 
         $this->getJson('/api/complaint-attachments/' . self::ATTACHMENT_ID . '/signed-url')
             ->assertOk();
+    }
+
+    public function test_barangay_head_cannot_get_signed_url_for_evidence_in_another_barangay(): void
+    {
+        DB::table('complaints')
+            ->where('id', self::COMPLAINT_ID)
+            ->update(['barangay_id' => self::OTHER_BARANGAY_ID]);
+
+        $storage = Mockery::mock(SupabaseStorageService::class);
+        $storage->shouldNotReceive('createSignedUrl');
+        $this->app->instance(SupabaseStorageService::class, $storage);
+        $this->authenticateAs(self::BARANGAY_HEAD_ID);
+
+        $this->getJson('/api/complaint-attachments/' . self::ATTACHMENT_ID . '/signed-url')
+            ->assertForbidden();
     }
 
     public function test_department_personnel_attachment_permission_is_preserved(): void

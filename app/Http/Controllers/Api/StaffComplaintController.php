@@ -19,6 +19,9 @@ class StaffComplaintController extends Controller
     //* Show complaints that have completed initial review and left the active intake queue.
     public function staffHistory(Request $request)
     {
+        $validated = $request->validate([
+            'tracking_number' => ['sometimes', 'string', 'max:22'],
+        ]);
         $user = $request->attributes->get('supabase_user');
 
         if (!$user || empty($user['id'])) {
@@ -27,7 +30,7 @@ class StaffComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || !$profile->is_active || $profile->role !== 'LGU-Staff') {
             return response()->json([
@@ -38,6 +41,9 @@ class StaffComplaintController extends Controller
         $complaints = Complaint::query()
             ->with(['category:id,name', 'barangay:id,name'])
             ->whereIn('status', ['assigned', 'in_progress', 'resolved', 'declined'])
+            ->when($validated['tracking_number'] ?? null, function ($query, $number) {
+                $query->where('tracking_number', strtoupper(trim($number)));
+            })
             ->orderByDesc('updated_at')
             ->paginate(10);
 
@@ -64,7 +70,7 @@ class StaffComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'LGU-Staff') {
             return response()->json([
@@ -105,7 +111,7 @@ class StaffComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'LGU-Staff') {
             return response()->json([
@@ -237,7 +243,7 @@ class StaffComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'LGU-Staff') {
             return response()->json([
@@ -414,7 +420,7 @@ class StaffComplaintController extends Controller
     {
         $user = $request->attributes->get('supabase_user');
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'LGU-Staff') {
             return response()->json([
@@ -425,7 +431,7 @@ class StaffComplaintController extends Controller
         $complaint = Complaint::with([
             'category:id,name',
             'barangay:id,name',
-            'attachments',
+            'attachments:id,complaint_id,file_name,mime_type,file_size,created_at',
         ])->find($complaintId);
 
         if (!$complaint) {
@@ -451,7 +457,7 @@ class StaffComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || $profile->role !== 'LGU-Staff') {
             return response()->json([
@@ -501,7 +507,7 @@ class StaffComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || !$profile->is_active || $profile->role !== 'LGU-Staff') {
             return response()->json([
@@ -513,7 +519,7 @@ class StaffComplaintController extends Controller
             'requester',
             'originBarangay',
             'destinationDepartment',
-            'complaint:id,title,status,category_id,is_anonymous',
+            'complaint:id,tracking_number,title,status,category_id,is_anonymous',
             'complaint.category:id,name',
         ])
             ->where('escalation_type', 'barangay_to_department')
@@ -544,7 +550,7 @@ class StaffComplaintController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (!$profile || !$profile->is_active || $profile->role !== 'LGU-Staff') {
             return response()->json([

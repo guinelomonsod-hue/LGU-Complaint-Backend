@@ -15,6 +15,11 @@ Laravel's `config/database.php` also declares SQLite, MySQL/MariaDB, and SQL Ser
 
 ## Local setup
 
+The Composer `setup` script includes `php artisan migrate --force`. Do not use
+`composer run setup` as a production deployment shortcut. Keep migrations in
+the separately reviewed and backed-up release step described in
+`../docs/DEPLOYMENT-CHECKLIST.md`.
+
 From the repository root, install the PHP dependencies and enter the backend directory:
 
 ```sh

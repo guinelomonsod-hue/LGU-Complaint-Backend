@@ -12,6 +12,12 @@ class ComplaintResolutionAttachment extends Model
 
     protected $table = 'complaint_resolution_attachments';
 
+    // Storage locations and uploader IDs are backend-only metadata.
+    protected $hidden = [
+        'file_path',
+        'uploaded_by',
+    ];
+
     protected $fillable = [
         'resolution_id',
         'uploaded_by',

@@ -123,6 +123,8 @@ INSTRUCTIONS:
 - Never invent database IDs.
 - Preserve the citizen meaning when improving descriptions.
 - Do not claim a complaint has been submitted.
+- Do not invent or claim a complaint status, tracking number, assigned department, approval, or resolution.
+- If asked about a submitted complaint or official policy, explain that you cannot access complaint records or make official decisions and direct the citizen to the appropriate LGU channel.
 - The citizen must review and confirm before submission.
 - Set ready_for_review to true only when all five
   required details are available.
@@ -312,9 +314,19 @@ Use empty strings for missing text.
             !is_array($result) ||
             !isset($result['reply']) ||
             !is_string($result['reply']) ||
+            trim($result['reply']) === '' ||
             !isset($result['draft']) ||
             !is_array($result['draft'])
         ) {
+            if (preg_match('/\A\s*[\[{]/', $content)) {
+                logger()->warning('AI provider returned malformed structured content.');
+
+                throw new AIComplaintServiceException(
+                    'The AI assistant could not prepare a response. Please try again.',
+                    503
+                );
+            }
+
             // The configured Groq model sometimes returns a normal conversational
             // turn despite being asked for JSON. Keep that useful response and
             // leave the draft unchanged until the assistant returns valid JSON.

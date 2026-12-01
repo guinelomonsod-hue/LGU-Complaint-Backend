@@ -33,7 +33,10 @@ class NotificationController extends Controller
 
         $query = Notification::query()
             ->where('profile_id', $profile->id)
-            ->with('complaint:id,title,status')
+            // Complaint titles are citizen-controlled and may contain
+            // identifying details. The notification UI uses the complaint ID
+            // for navigation and does not need the title here.
+            ->with('complaint:id,tracking_number,status')
             ->orderByDesc('created_at')
             ->orderByDesc('id');
 

@@ -61,7 +61,7 @@ class AdminComplaintController extends Controller
     private function adminProfile(Request $request): ?Profile
     {
         $user = $request->attributes->get('supabase_user');
-        $profile = !empty($user['id']) ? Profile::find($user['id']) : null;
+        $profile = !empty($user['id']) ? $request->attributes->get('profile') : null;
 
         return $profile && $profile->is_active && $profile->role === 'System Administrator'
             ? $profile

@@ -70,6 +70,65 @@ class AIComplaintServiceTest extends TestCase
         );
     }
 
+    public function test_backend_does_not_mark_an_incomplete_draft_ready_even_if_model_requests_it(): void
+    {
+        $categoryId = '11111111-1111-4111-8111-111111111111';
+        $barangayId = '22222222-2222-4222-8222-222222222222';
+        \Illuminate\Support\Facades\DB::table('complaint_categories')->insert([
+            'id' => $categoryId,
+            'name' => 'Roads',
+            'description' => 'Road maintenance',
+            'is_active' => true,
+        ]);
+        \Illuminate\Support\Facades\DB::table('barangays')->insert([
+            'id' => $barangayId,
+            'name' => 'Central',
+            'code' => 'CENTRAL',
+        ]);
+        Http::fake(['*' => Http::response([
+            'choices' => [[
+                'message' => ['content' => json_encode([
+                    'reply' => 'Please add a specific location.',
+                    'ready_for_review' => true,
+                    'draft' => [
+                        'title' => 'Damaged road',
+                        'category_id' => $categoryId,
+                        'barangay_id' => $barangayId,
+                        'location' => '',
+                        'description' => 'The road is damaged near the market.',
+                    ],
+                ])],
+            ]],
+        ])]);
+
+        $result = app(AIComplaintService::class)->chat([
+            ['role' => 'user', 'text' => 'The road near the market is damaged.'],
+        ]);
+
+        $this->assertFalse($result['ready_for_review']);
+        $this->assertSame('', $result['draft']['location']);
+    }
+
+    public function test_malformed_json_provider_content_returns_a_retryable_error(): void
+    {
+        Http::fake(['*' => Http::response([
+            'choices' => [[
+                'message' => ['content' => '{"reply": '],
+            ]],
+        ])]);
+
+        try {
+            app(AIComplaintService::class)->chat([
+                ['role' => 'user', 'text' => 'Please help.'],
+            ]);
+            $this->fail('Expected malformed structured content to be rejected.');
+        } catch (AIComplaintServiceException $exception) {
+            $this->assertSame(503, $exception->httpStatus());
+            $this->assertStringContainsString('Please try again', $exception->getMessage());
+            $this->assertStringNotContainsString('{"reply"', $exception->getMessage());
+        }
+    }
+
     public function test_provider_rate_limit_returns_a_clear_retry_message(): void
     {
         Http::fake(['*' => Http::response([

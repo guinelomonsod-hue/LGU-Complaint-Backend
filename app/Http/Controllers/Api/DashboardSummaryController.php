@@ -142,7 +142,9 @@ class DashboardSummaryController extends Controller
             ->groupBy('status')
             ->pluck('aggregate', 'status');
 
-        $statistics = ['total_complaints' => (clone $complaints)->count()];
+        // The grouped counts already cover every stored status, so reuse them
+        // for the total instead of issuing a second full complaint count.
+        $statistics = ['total_complaints' => (int) $counts->sum()];
         foreach (self::COMPLAINT_STATUSES as $status) {
             $statistics[$status] = (int) $counts->get($status, 0);
         }

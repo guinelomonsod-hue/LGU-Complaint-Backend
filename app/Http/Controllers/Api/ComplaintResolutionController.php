@@ -37,7 +37,7 @@ class ComplaintResolutionController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         // Only active Barangay Heads and Department Personnel can submit.
         if (
@@ -65,6 +65,7 @@ class ComplaintResolutionController extends Controller
                 'required',
                 'image',
                 'mimes:jpg,jpeg,png,webp',
+                'mimetypes:image/jpeg,image/png,image/webp',
                 'max:10240',
             ],
             'evidence' => [
@@ -76,6 +77,7 @@ class ComplaintResolutionController extends Controller
             'evidence.*' => [
                 'file',
                 'mimes:jpg,jpeg,png,pdf,webp',
+                'mimetypes:image/jpeg,image/png,application/pdf,image/webp',
                 'max:10240',
             ],
         ]);
@@ -156,11 +158,11 @@ class ComplaintResolutionController extends Controller
 
         try {
             $uploads = [[
-                'file' => $request->file('before_photo'),
+                'file' => $validated['before_photo'],
                 'evidence_type' => 'before',
             ]];
 
-            foreach ($request->file('evidence') as $file) {
+            foreach ($validated['evidence'] as $file) {
                 $uploads[] = [
                     'file' => $file,
                     'evidence_type' => 'supporting',
@@ -170,7 +172,7 @@ class ComplaintResolutionController extends Controller
             // Upload required before photo and supporting evidence first.
             foreach ($uploads as $upload) {
                 $file = $upload['file'];
-                $extension = $file->extension() ?: 'bin';
+                $extension = strtolower($file->guessExtension() ?: 'bin');
 
                 $path = "resolutions/{$complaint->id}/{$resolutionId}/"
                     . Str::uuid() . ".{$extension}";
@@ -259,7 +261,10 @@ class ComplaintResolutionController extends Controller
                         'resolution_id' => $resolution->id,
                         'uploaded_by' => $profile->id,
                         'file_path' => $uploaded['path'],
-                        'file_name' => $file->getClientOriginalName(),
+                        // Never persist client-controlled filenames. They can
+                        // contain identity information or misleading markup.
+                        'file_name' => $uploaded['evidence_type']
+                            . '.' . strtolower($file->guessExtension() ?: 'bin'),
                         'mime_type' => $file->getMimeType(),
                         'file_size' => $file->getSize(),
                         'evidence_type' => $uploaded['evidence_type'],
@@ -290,7 +295,7 @@ class ComplaintResolutionController extends Controller
                 'message' => 'Resolution submitted successfully and is awaiting LGU-Staff review.',
                 'data' => $resolution->load([
                     'submitter',
-                    'attachments',
+                    'attachments:id,resolution_id,uploaded_by,file_name,mime_type,file_size,evidence_type,created_at',
                 ]),
             ], 201);
 
@@ -324,7 +329,7 @@ class ComplaintResolutionController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||
@@ -342,16 +347,22 @@ class ComplaintResolutionController extends Controller
         )
             ->with([
                 'submitter',
-                'attachments',
+                'attachments:id,resolution_id,uploaded_by,file_name,mime_type,file_size,evidence_type,created_at',
                 'complaint.citizen',
                 'complaint.category',
                 'complaint.barangay',
                 'complaint.activeAssignment.assignee',
-                'complaint.resolutions.submitter',
                 'complaint.resolutions.reviewer',
             ])
             ->latest('submitted_at')
             ->paginate(10);
+
+        foreach ($resolutions->items() as $resolution) {
+            $this->redactAnonymousResolutionAttachmentNames(
+                $resolution,
+                $resolution->complaint
+            );
+        }
 
         return response()->json([
             'message' => 'Pending resolutions retrieved successfully.',
@@ -378,7 +389,7 @@ class ComplaintResolutionController extends Controller
             ], 401);
         }
 
-        $profile = Profile::find($user['id']);
+        $profile = $request->attributes->get('profile');
 
         if (
             !$profile ||
@@ -495,11 +506,16 @@ class ComplaintResolutionController extends Controller
                 'resolution' => $resolution->fresh()->load([
                     'submitter',
                     'reviewer',
-                    'attachments',
+                    'attachments:id,resolution_id,uploaded_by,file_name,mime_type,file_size,evidence_type,created_at',
                 ]),
                 'complaint' => $complaint->fresh(),
             ];
         });
+
+        $this->redactAnonymousResolutionAttachmentNames(
+            $result['resolution'],
+            $result['complaint']
+        );
 
         return response()->json([
             'message' => $validated['decision'] === 'approved'
@@ -507,5 +523,23 @@ class ComplaintResolutionController extends Controller
                 : 'Resolution returned successfully. Complaint remains in progress.',
             'data' => $result,
         ]);
+    }
+
+    /**
+     * Hide client-supplied resolution evidence filenames when the related
+     * complaint is anonymous. This changes only the response model instance.
+     */
+    private function redactAnonymousResolutionAttachmentNames(
+        ComplaintResolution $resolution,
+        ?Complaint $complaint
+    ): void {
+        if (!$complaint?->is_anonymous) {
+            return;
+        }
+
+        $resolution->attachments?->each(function (ComplaintResolutionAttachment $attachment): void {
+            $attachment->setAttribute('file_name', 'Anonymous evidence');
+            $attachment->makeHidden(['uploaded_by', 'file_path']);
+        });
     }
 }

@@ -3,15 +3,23 @@ namespace App\Http\Middleware;
 
 use App\Models\Profile;
 use App\Services\SupabaseAdminService;
+use App\Services\SupabaseSessionVerifier;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Str;
+use Throwable;
 
 class VerifySupabaseToken
 {
+    public function __construct(
+        private readonly SupabaseSessionVerifier $sessionVerifier
+    ) {
+    }
+
     private const PERSONNEL_AUTH_ROLES = [
         'System Administrator',
         'Barangay_Head',
@@ -45,6 +53,8 @@ public function handle(Request $request, Closure $next): Response
         $claims === null
         || !is_string($claims['sub'] ?? null)
         || $claims['sub'] === ''
+        || !is_string($claims['session_id'] ?? null)
+        || !Str::isUuid($claims['session_id'])
         || (!is_int($claims['exp'] ?? null) && !is_float($claims['exp'] ?? null))
         || !is_finite((float) $claims['exp'])
         || $claims['exp'] <= time()
@@ -165,6 +175,28 @@ public function handle(Request $request, Closure $next): Response
     } elseif (!hash_equals($user['id'], $claims['sub'])) {
         return response()->json([
             'message' => 'Invalid authentication token claims.',
+        ], 401);
+    }
+
+    // User verification results may be cached, but session existence is not.
+    // Supabase access JWTs remain usable after sign-out until exp unless the
+    // session row is checked. Querying auth.sessions on every request provides
+    // prompt revocation without another Auth HTTP request per API call.
+    try {
+        $hasActiveSession = $this->sessionVerifier->hasActiveSession(
+            $user['id'],
+            $claims['session_id']
+        );
+    } catch (Throwable) {
+        // Fail closed if the session table is unreachable or not readable.
+        return response()->json([
+            'message' => 'Authentication session validation is unavailable.',
+        ], 503);
+    }
+
+    if (!$hasActiveSession) {
+        return response()->json([
+            'message' => 'Invalid or Expired token.',
         ], 401);
     }
 

@@ -5,6 +5,7 @@ namespace Tests;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Support\Facades\Http;
+use App\Services\SupabaseSessionVerifier;
 use RuntimeException;
 
 abstract class TestCase extends BaseTestCase
@@ -16,6 +17,12 @@ abstract class TestCase extends BaseTestCase
         parent::setUp();
 
         Http::preventStrayRequests();
+        $this->app->instance(SupabaseSessionVerifier::class, new class implements SupabaseSessionVerifier {
+            public function hasActiveSession(string $userId, string $sessionId): bool
+            {
+                return true;
+            }
+        });
 
         if (getenv('FINDING30_POSTGRES_SUITE') !== '1') {
             return;
@@ -84,7 +91,7 @@ abstract class TestCase extends BaseTestCase
         );
         $claims = [
             'sub' => $subject,
-            'session_id' => 'synthetic-session-id',
+            'session_id' => '99999999-9999-4999-8999-999999999999',
             'exp' => time() + 3600,
         ];
         if ($amr !== null) {

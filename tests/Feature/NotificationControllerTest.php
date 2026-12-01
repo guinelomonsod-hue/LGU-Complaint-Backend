@@ -40,6 +40,7 @@ class NotificationControllerTest extends TestCase
             $table->uuid('id')->primary();
             $table->string('title');
             $table->string('status');
+            $table->boolean('is_anonymous')->default(false);
             $table->timestamps();
         });
 
@@ -247,13 +248,16 @@ class NotificationControllerTest extends TestCase
 
     public function test_notification_complaint_relationship_is_preserved_in_page_response(): void
     {
+        DB::table('complaints')
+            ->where('id', self::COMPLAINT_ID)
+            ->update(['is_anonymous' => true]);
         $this->insertNotifications(self::CITIZEN_ID, 1);
         $this->authenticateAs(self::CITIZEN_ID, 'citizen@example.com');
 
         $this->getJson('/api/notifications')
             ->assertOk()
             ->assertJsonPath('data.data.0.complaint.id', self::COMPLAINT_ID)
-            ->assertJsonPath('data.data.0.complaint.title', 'Test complaint')
+            ->assertJsonMissingPath('data.data.0.complaint.title')
             ->assertJsonPath('data.data.0.title', 'Notification 1')
             ->assertJsonPath('data.data.0.message', 'Message 1');
     }

@@ -17,7 +17,7 @@ class RedactAnonymousComplaintIdentity
         if (
             !($response instanceof JsonResponse)
             || !$profile
-            || in_array($profile->role, ['citizen', 'System Administrator'], true)
+            || $profile->role === 'citizen'
         ) {
             return $response;
         }
@@ -73,7 +73,7 @@ class RedactAnonymousComplaintIdentity
 
         if ($insideAnonymousComplaint && array_key_exists('file_name', $value)) {
             $value['file_name'] = 'Anonymous evidence';
-            unset($value['uploaded_by']);
+            unset($value['uploaded_by'], $value['file_path']);
         }
 
         return $value;

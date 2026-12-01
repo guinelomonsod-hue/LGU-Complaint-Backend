@@ -31,27 +31,6 @@ class StaffReportController extends Controller
     {
         $complaints = $this->citizenComplaintsQuery();
 
-        $total = (clone $complaints)->count('complaints.id');
-
-        $pending = (clone $complaints)
-            ->whereIn('complaints.status', [
-                'submitted',
-                'under_review',
-                'accepted'
-            ])
-            ->count('complaints.id');
-
-        $inProgress = (clone $complaints)
-            ->whereIn('complaints.status', [
-                'assigned',
-                'in_progress'
-            ])
-            ->count('complaints.id');
-
-        $resolved = (clone $complaints)
-            ->where('complaints.status', 'resolved')
-            ->count('complaints.id');
-
         // Count complaints by status.
         $byStatus = (clone $complaints)
             ->select('complaints.status')
@@ -65,6 +44,19 @@ class StaffReportController extends Controller
                     'total' => (int) $item->total
                 ];
             });
+
+        $statusTotals = $byStatus->pluck('total', 'status');
+        $total = (int) $statusTotals->sum();
+        $pending = (int) $statusTotals->only([
+            'submitted',
+            'under_review',
+            'accepted',
+        ])->sum();
+        $inProgress = (int) $statusTotals->only([
+            'assigned',
+            'in_progress',
+        ])->sum();
+        $resolved = (int) $statusTotals->get('resolved', 0);
 
         // Count complaints by category.
         $byCategory = (clone $complaints)
@@ -205,7 +197,7 @@ class StaffReportController extends Controller
 
         // Get logged-in staff.
         $user = $request->attributes->get('supabase_user');
-        $staff = Profile::find($user['id'] ?? null);
+        $staff = $request->attributes->get('profile');
 
         if (!$staff || $staff->role !== 'LGU-Staff' || !$staff->is_active) {
             return response()->json([
@@ -454,11 +446,17 @@ class StaffReportController extends Controller
 
         // Verify active LGU Staff.
         $user = $request->attributes->get('supabase_user');
-        $staff = Profile::find($user['id'] ?? null);
+        $staff = $request->attributes->get('profile');
 
         if (!$staff || $staff->role !== 'LGU-Staff' || !$staff->is_active) {
             return response()->json([
                 'message' => 'Only active LGU Staff can upload report PDFs.',
+            ], 403);
+        }
+
+        if ((string) $report->generated_by !== (string) $staff->id) {
+            return response()->json([
+                'message' => 'You are not authorized to replace this report PDF.',
             ], 403);
         }
 
@@ -497,7 +495,6 @@ class StaffReportController extends Controller
                 'report' => [
                     'id' => $report->id,
                     'report_number' => $report->report_number,
-                    'file_path' => $report->file_path,
                 ],
             ]);
         } catch (Throwable $exception) {
@@ -529,7 +526,7 @@ class StaffReportController extends Controller
     ) {
         // Verify active LGU Staff.
         $user = $request->attributes->get('supabase_user');
-        $staff = Profile::find($user['id'] ?? null);
+        $staff = $request->attributes->get('profile');
 
         if (!$staff || $staff->role !== 'LGU-Staff' || !$staff->is_active) {
             return response()->json([

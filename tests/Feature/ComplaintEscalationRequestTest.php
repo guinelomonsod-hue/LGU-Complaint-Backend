@@ -101,6 +101,11 @@ class ComplaintEscalationRequestTest extends TestCase
             $table->timestamps();
         });
 
+        $migration = require database_path(
+            'migrations/2026_12_01_000002_add_unique_pending_external_escalation_index.php'
+        );
+        $migration->up();
+
         DB::table('barangays')->insert([
             'id' => $this->barangayId,
             'name' => 'Test Barangay',
@@ -286,6 +291,41 @@ class ComplaintEscalationRequestTest extends TestCase
             'higher_authority_office' => 'Mayor’s Office',
             'status' => 'pending',
         ]);
+    }
+
+    public function test_duplicate_pending_external_escalation_is_rejected_without_creating_another_row(): void
+    {
+        $this->assignComplaintToDepartmentHead();
+        $this->authenticateAs($this->departmentHeadId, $this->departmentEmail);
+
+        $firstResponse = $this->postJson(
+            "/api/complaints/{$this->complaintId}/escalations",
+            [
+                'reason' => 'This issue requires authority beyond our department.',
+                'higher_authority_office' => 'Mayor Office',
+            ]
+        );
+        $firstResponse->assertCreated();
+
+        $secondResponse = $this->postJson(
+            "/api/complaints/{$this->complaintId}/escalations",
+            [
+                'reason' => 'This issue still requires authority beyond our department.',
+                'higher_authority_office' => 'Mayor Office',
+            ]
+        );
+        $secondResponse->assertUnprocessable()
+            ->assertJsonPath('message', 'This complaint already has a pending external escalation.');
+
+        $this->assertDatabaseCount('complaint_escalations', 1);
+    }
+
+    public function test_partial_unique_index_blocks_duplicate_pending_external_escalations(): void
+    {
+        $this->createPendingExternalEscalation();
+
+        $this->expectException(\Illuminate\Database\QueryException::class);
+        $this->createPendingExternalEscalation();
     }
 
     public function test_citizen_cannot_request_escalation(): void
